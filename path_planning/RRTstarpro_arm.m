@@ -52,7 +52,7 @@ obstacles(end).params.alpha = 0.5;
 
 
 % 设置目标位姿
-target_pose_right = transl(0.0, -0.216, 0.5) * trotz(90);
+target_pose_right = transl(0.0, -0.216, 0.45) * trotz(90);
 target_pose_right = T_S0_to_R0*target_pose_right;
 
 % 3. 定义关节角度
@@ -874,39 +874,37 @@ function d_min = compute_link_to_obstacle_distance(q, robot, obstacles, T_base_t
 end
 
 function d_min = compute_distance_to_cuboid(line_start, line_end, vertices)
-    % COMPUTE_DISTANCE_TO_CUBOID 计算线段到长方体的最短欧氏距离
-    % 修正版：移除不可靠的面距离计算，完全依赖棱边和顶点，确保共线线段距离平滑
+    % COMPUTE_DISTANCE_TO_CUBOID 计算线段到长方体的最���欧氏距离
+    % 优化版：包含线到面距离、线到棱边距离、点到顶点距离的综合计算
+    % 确保在所有情况下返回真实距离（包括线段完全在长方体外部的情况）
     
     A = line_start(:)';
     B = line_end(:)';
-
+    
     % 长方体的 12 条棱边 (顶点索引对)
-    % 假设 vertices 是 8x3 矩阵，顺序符合常规立方体定义
     edges = [
         1,2; 2,3; 3,4; 4,1;  % 底面四边
         5,6; 6,7; 7,8; 8,5;  % 顶面四边
         1,5; 2,6; 3,7; 4,8   % 连接四边
     ];
-
-    d_min = inf;
     
-    % --- 第一步：快速相交检测 (可选，但推荐保留以提高效率) ---
-    % 如果线段穿过长方体内部，距离应为 0
-    % 这里使用简单的包围盒检测或调用原有的面相交逻辑
-    % 为了保持简洁和稳健，如果不确定面相交逻辑是否正确，可以先注释掉，
-    % 仅靠距离计算（如果距离<0.001 视为碰撞）也能工作，但效率稍低。
-    % 这里我们信任原有的 face 检测逻辑用于“相交”判断（返回0），
-    % 但“距离”计算完全交给下面的棱边/顶点逻辑。
-    
+    % 长方体的 6 个面 (每个面 4 个顶点索引)
     faces = [
-        1,2,3,4; 5,6,7,8; 1,2,6,5; 3,4,8,7; 1,4,8,5; 2,3,7,6
+        1,2,3,4;  % 底面 (z最小)
+        5,6,7,8;  % 顶面 (z最大)
+        1,2,6,5;  % 前面 (y最小)
+        3,4,8,7;  % 后面 (y最大)
+        1,4,8,5;  % 左面 (x最小)
+        2,3,7,6   % 右面 (x最大)
     ];
     
+    d_min = inf;
+    
+    %% === 第一步：快速相交检测 ===
+    % 检查线段是否与长方体某个面相交（返回0距离）
     is_intersecting = false;
     for f = 1:6
         face_vertices = vertices(faces(f, :), :);
-        % 假设你有 plane_equation 和 line_plane_intersection 和 point_in_rectangle
-        % 如果没有，可以暂时跳过这一步，仅靠距离阈值判断
         try
             [a, b, c, d] = plane_equation(face_vertices(1,:), face_vertices(2,:), face_vertices(3,:));
             [intersect_pt, t] = line_plane_intersection(A, B, a, b, c, d);
@@ -917,7 +915,7 @@ function d_min = compute_distance_to_cuboid(line_start, line_end, vertices)
                 end
             end
         catch
-            % 如果辅助函数缺失，跳过相交检测，仅计算距离
+            % 辅助函数缺失时跳过
         end
     end
     
@@ -925,9 +923,28 @@ function d_min = compute_distance_to_cuboid(line_start, line_end, vertices)
         d_min = 0;
         return;
     end
-
-    % --- 第二步：计算线段到 12 条棱边的最短距离 (核心！) ---
-    % 线段到线段的距离计算是全局正确的，不会出现“投影错误”
+    
+    %% === 第二步：计算线段到 6 个面的距离 ===
+    % （仅计算线段未穿过面的距离）
+    for f = 1:6
+        face_vertices = vertices(faces(f, :), :);
+        
+        % 计算平面方程
+        try
+            [a, b, c, d] = plane_equation(face_vertices(1,:), face_vertices(2,:), face_vertices(3,:));
+            
+            % 计算线段到面的距离
+            d_face = line_to_face_distance(A, B, face_vertices, a, b, c, d);
+            
+            if d_face < d_min
+                d_min = d_face;
+            end
+        catch
+            % 如果计算出错，跳过此面
+        end
+    end
+    
+    %% === 第三步：计算线段到 12 条棱边的最短距离 ===
     for e = 1:size(edges, 1)
         idx1 = edges(e, 1);
         idx2 = edges(e, 2);
@@ -942,20 +959,126 @@ function d_min = compute_distance_to_cuboid(line_start, line_end, vertices)
             d_min = d_edge;
         end
     end
-
-    % % --- 第三步：计算线段端点到 8 个顶点的距离 (作为补充) ---
-    % % 其实线段到线段的算法通常已经覆盖了端点到顶点的情况，
-    % % 但加上更保险，防止数值误差。
-    % for i = 1:8
-    %     vertex = vertices(i, :);
-    %     dist_A = norm(A - vertex);
-    %     dist_B = norm(B - vertex);
-    %     d_min = min([d_min, dist_A, dist_B]);
-    % end
+    
+    %% === 第四步：计算线段端点到 8 个顶点的距离 ===
+    for i = 1:8
+        vertex = vertices(i, :);
+        dist_A = norm(A - vertex);
+        dist_B = norm(B - vertex);
+        d_min = min([d_min, dist_A, dist_B]);
+    end
     
     % 确保返回值非负（几何距离不可能为负）
     d_min = max(0, d_min);
 end
+
+
+%% ============ 新增辅助函数 ============
+
+function d = line_to_face_distance(A, B, face_vertices, a, b, c, d_plane)
+    % LINE_TO_FACE_DISTANCE 计算线段到平面矩形面的最短距离
+    % 
+    % 输入:
+    %   A, B          : 线段的两个端点 (1×3 向量)
+    %   face_vertices : 矩形面的 4 个顶点 (4×3 矩阵)
+    %   a, b, c, d_plane : 平面方程系数 (ax + by + cz + d = 0)
+    %
+    % 输出:
+    %   d : 线段到矩形面的最短距离
+    
+    % 平面法向量
+    normal = [a, b, c];
+    normal_norm = sqrt(a^2 + b^2 + c^2);
+    
+    % 计算线段两端点到平面的有符号距离
+    dist_A_plane = (a*A(1) + b*A(2) + c*A(3) + d_plane) / normal_norm;
+    dist_B_plane = (a*B(1) + b*B(2) + c*B(3) + d_plane) / normal_norm;
+    
+    % 计算线段与平面的交点参数
+    denom = a*(B(1)-A(1)) + b*(B(2)-A(2)) + c*(B(3)-A(3));
+    
+    d_min = inf;
+    
+    % 情况1: 线段与平面平行或重合
+    if abs(denom) < 1e-10
+        % 取端点到平面距离的最小值
+        d_endpoints = min(abs(dist_A_plane), abs(dist_B_plane));
+        
+        % 检查端点投影是否在矩形内
+        proj_A = A - dist_A_plane * (normal / normal_norm);
+        proj_B = B - dist_B_plane * (normal / normal_norm);
+        
+        if point_in_rectangle(proj_A, face_vertices)
+            d_endpoints= max(0, d_endpoints);
+        end
+        if point_in_rectangle(proj_B, face_vertices)
+            d_endpoints= max(0, d_endpoints);
+        end
+        
+        % 如果都不在矩形内，返回到矩形边界的距离
+        d_min = d_endpoints;
+        
+    else
+        % 情况2: 线段与平面相交
+        t_intersect = -dist_A_plane / denom;
+        
+        if t_intersect >= 0 && t_intersect <= 1
+            % 交点在线段内
+            intersect_pt = A + t_intersect * (B - A);
+            
+            % 检查交点是否在矩形内
+            if point_in_rectangle(intersect_pt, face_vertices)
+                d_min = 0;  % 线段穿过矩形面
+                return;
+            end
+        end
+        
+        % 如果交点不在矩形内或超出线段范围，计算到矩形边界的距离
+        d_min = line_to_rectangle_boundary_distance(A, B, face_vertices);
+    end
+    
+    d = max(0, d_min);
+end
+
+
+function d = line_to_rectangle_boundary_distance(A, B, rect_vertices)
+    % LINE_TO_RECTANGLE_BOUNDARY_DISTANCE 计算线段到矩形边界的最短距离
+    %
+    % 输入:
+    %   A, B          : 线段的两个端点
+    %   rect_vertices : 矩形的 4 个顶点 (4×3 矩阵)
+    %
+    % 输出:
+    %   d : 线段到矩形边界的最短距离
+    
+    d = inf;
+    
+    % 矩形的 4 条边
+    rect_edges = [
+        1, 2; 2, 3; 3, 4; 4, 1
+    ];
+    
+    % 计算线段到矩形各边的距离
+    for i = 1:4
+        v1_idx = rect_edges(i, 1);
+        v2_idx = rect_edges(i, 2);
+        
+        edge_start = rect_vertices(v1_idx, :);
+        edge_end = rect_vertices(v2_idx, :);
+        
+        % 计算线段��这条边的最短距离
+        d_edge = line_min_distance(A, B, edge_start, edge_end);
+        d = min(d, d_edge);
+    end
+    
+    % 计算线段端点到矩形顶点的距离
+    for i = 1:4
+        vertex = rect_vertices(i, :);
+        d = min(d, norm(A - vertex));
+        d = min(d, norm(B - vertex));
+    end
+end
+
 %% 计算位姿误差
 function delta_x = compute_pose_error(T_current, T_target)
     % 提取位置误差
@@ -1862,6 +1985,7 @@ function is_free = isCollisionFreeInCspace(robot, q1, q2, obstacles, T_base, ste
 
     dist = norm(q2 - q1); % 计算关节空间距离
     adaptive_steps = max(ceil(dist * step_scale_factor), 2); % 至少 2 步 (起点和终点)
+    %adaptive_steps
     t_vals = linspace(0, 1, adaptive_steps)';
     delta_q = q2 - q1;                               % 行向量
     

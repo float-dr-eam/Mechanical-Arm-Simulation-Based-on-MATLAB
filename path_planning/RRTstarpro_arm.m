@@ -184,7 +184,7 @@ function process_path_result(smooth_path, robot, obstacles, T_base_to_robot, par
 
         % 可视化路径
         if params.animate
-            visualize_path_animation(robot, smooth_path, T_base_to_robot, obstacles, true, params.step_scale_factor);
+            visualize_path_animation(robot, smooth_path, T_base_to_robot, obstacles, true, 1);
         end
 
         % 绘制关节角度轨迹
@@ -416,7 +416,7 @@ function [smooth_path, found_path, connection_info, Tree_A, Tree_B] = rrt_star_p
         planned_path_q = [path_A; path_B_rev];
         
         % 平滑路径
-        smooth_path = smooth_path_in_cspace(planned_path_q, robot, obstacles, T_base_to_robot, 5);
+        smooth_path = smooth_path_in_cspace(planned_path_q, robot, obstacles, T_base_to_robot, 3,100);
         
         fprintf('规划路径长度: %d 个点 -> 平滑后: %d 个点\n', size(planned_path_q,1), size(smooth_path,1));
     else
@@ -2017,21 +2017,23 @@ function path_q = extract_path(tree, goal_idx)
         current_idx = tree.parent(current_idx);
     end
 end
+
 % function smoothed_path_q = smooth_path_in_cspace(path_q, robot, obstacles, T_base, window_size)
-%     % 使用B样条平滑路径，并验证平滑后的路径是否仍然无碰撞
+%     % 使用移动平均平滑路径，并验证平滑后的路径
 %     n = size(path_q, 1);
-%     if n <= 3
+%     if n <= window_size
 %         smoothed_path_q = path_q;
 %         return;
 %     end
 % 
-%     % 使用B样条平滑
-%     t = linspace(0, 1, n);
-%     knots = spmak(t, path_q);
+%     smoothed_path_q = zeros(size(path_q));
+%     half_window = floor(window_size / 2);
 % 
-%     % 生成平滑路径
-%     t_smooth = linspace(0, 1, 100);
-%     smoothed_path_q = fnval(knots, t_smooth);
+%     for i = 1:n
+%         start_idx = max(1, i - half_window);
+%         end_idx = min(n, i + half_window);
+%         smoothed_path_q(i, :) = mean(path_q(start_idx:end_idx, :), 1);
+%     end
 % 
 %     % 验证平滑后的路径是否仍然无碰撞 (可选，如果平滑步数不多，风险较低)
 %     % 这里为了效率，仅采样验证一部分点
@@ -2041,9 +2043,8 @@ end
 %         for i = 1:length(indices_to_verify)
 %             idx = indices_to_verify(i);
 %             q_test = smoothed_path_q(idx, :);
-%             [col_any, ~, ~] = collision_detect_unified(robot, q_test, obstacles, T_base);
-%             if col_any
-%                 % 检查任何障碍物
+%             [col_any, ~, ~] = collision_detect_unified(robot, q_test, obstacles, T_base); % 新调用
+%             if col_any % 检查任何障碍物
 %                 warning('平滑路径在第 %d 个点处检测到碰撞，可能需要调整平滑参数或增加验证步数。', idx);
 %                 % 可以选择返回原始路径或截断
 %                 smoothed_path_q = path_q; % 保守起见，返回原始路径
@@ -2052,42 +2053,129 @@ end
 %         end
 %     end
 % end
-%function smoothed_path_q = smooth_path_in_cspace(path_q, robot, cyl_C, cyl_D, cyl_r, body_v, T_base, window_size)
-function smoothed_path_q = smooth_path_in_cspace(path_q, robot, obstacles, T_base, window_size)
-    % 使用移动平均平滑路径，并验证平滑后的路径
+function smoothed_path_q = smooth_path_in_cspace(path_q, robot, obstacles, T_base, spline_degree, num_samples)
+    % 使用B样条曲线平滑路径，并验证平滑后的路径
+    % 
+    % 输入参数:
+    %   path_q: 原始路径点 (n x dof 矩阵)
+    %   robot: 机器人模型
+    %   obstacles: 障碍物列表
+    %   T_base: 机器人基座变换矩阵
+    %   spline_degree: B样条曲线次数 (推荐 3 或 4)
+    %   num_samples: 采样点数量 (决定平滑度和分辨率)
+    %
+    % 输出:
+    %   smoothed_path_q: 平滑后的路径点
+    
+    % 设置默认参数
+    if nargin < 5 || isempty(spline_degree)
+        spline_degree = 3;  % 三次B样条，平衡平滑度和保真度
+    end
+    
+    if nargin < 6 || isempty(num_samples)
+        num_samples = max(100, size(path_q, 1) * 2);  % 默认采样点数
+    end
+    
     n = size(path_q, 1);
-    if n <= window_size
+    dof = size(path_q, 2);
+    
+    % 检查路径点数量是否足够
+    if n < spline_degree + 1
+        warning('路径点数量不足，无法构造 %d 次B样条曲线。返回原始路径。', spline_degree);
         smoothed_path_q = path_q;
         return;
     end
-
-    smoothed_path_q = zeros(size(path_q));
-    half_window = floor(window_size / 2);
-
-    for i = 1:n
-        start_idx = max(1, i - half_window);
-        end_idx = min(n, i + half_window);
-        smoothed_path_q(i, :) = mean(path_q(start_idx:end_idx, :), 1);
+    
+    % ========== B样条曲线平滑 ==========
+    
+    % 1. 参数化原始路径点 (使用弦长参数化)
+    t_original = chord_length_parameterization(path_q);
+    
+    % 2. 生成新的参数值 (均匀采样)
+    t_new = linspace(t_original(1), t_original(end), num_samples);
+    
+    % 3. 对每个自由度分别进行B样条插值
+    smoothed_path_q = zeros(num_samples, dof);
+    
+    for j = 1:dof
+        % 使用MATLAB的spline函数进行B样条插值
+        % spline_degree控制曲线的平滑程度
+        smoothed_path_q(:, j) = spline_interpolation(t_original, path_q(:, j), t_new, spline_degree);
     end
-
-    % 验证平滑后的路径是否仍然无碰撞 (可选，如果平滑步数不多，风险较低)
-    % 这里为了效率，仅采样验证一部分点
-    verify_steps = 50;
-    if n > verify_steps
-        indices_to_verify = round(linspace(1, n, verify_steps));
-        for i = 1:length(indices_to_verify)
-            idx = indices_to_verify(i);
-            q_test = smoothed_path_q(idx, :);
-            % [col_cyl, ~] = collision_detect_cylinder(robot, q_test, cyl_C, cyl_D, cyl_r, T_base); % 旧调用
-            % [col_body, ~] = collision_detect_cuboid(robot, q_test, body_v, T_base, true); % 旧调用
-            [col_any, ~, ~] = collision_detect_unified(robot, q_test, obstacles, T_base); % 新调用
-            if col_any % 检查任何障碍物
-                warning('平滑路径在第 %d 个点处检测到碰撞，可能需要调整平滑参数或增加验证步数。', idx);
-                % 可以选择返回原始路径或截断
-                smoothed_path_q = path_q; % 保守起见，返回原始路径
-                return;
-            end
+    
+    % ========== 路径验证 ==========
+    
+    % 验证平滑后的路径是否仍然无碰撞
+    verify_steps = min(100, num_samples);  % 验证100个点或全部点
+    indices_to_verify = round(linspace(1, num_samples, verify_steps));
+    
+    collision_detected = false;
+    collision_idx = 0;
+    
+    for i = 1:length(indices_to_verify)
+        idx = indices_to_verify(i);
+        q_test = smoothed_path_q(idx, :);
+        
+        % 调用碰撞检测函数
+        [col_any, ~, ~] = collision_detect_unified(robot, q_test, obstacles, T_base);
+        
+        if col_any
+            collision_detected = true;
+            collision_idx = idx;
+            break;
         end
+    end
+    
+    % 如果检测到碰撞，采取保守策略
+    if collision_detected
+        warning('B样条平滑路径在第 %d 个点处检测到碰撞。', collision_idx);
+        warning('建议: 1) 减小spline_degree  2) 增加原始路径点密度  3) 调整障碍物');
+        
+        % 可选策略1: 返回原始路径
+        % smoothed_path_q = path_q;
+        
+        % 可选策略2: 尝试降低平滑度重新计算
+        if spline_degree > 2
+            warning('尝试使用二次B样条重新平滑...');
+            smoothed_path_q = smooth_path_in_cspace(path_q, robot, obstacles, T_base, 2, num_samples);
+        else
+            % 二次B样条仍然碰撞，返回原始路径
+            warning('二次B样条仍然碰撞，返回原始路径');
+            smoothed_path_q = path_q;
+        end
+    end
+end
+% ========== 辅助函数 ==========
+
+function t = chord_length_parameterization(points)
+    % 弦长参数化: 根据点之间的距离分配参数值
+    n = size(points, 1);
+    t = zeros(n, 1);
+    
+    for i = 2:n
+        dist = norm(points(i, :) - points(i-1, :));
+        t(i) = t(i-1) + dist;
+    end
+    
+    % 归一化到 [0, 1]
+    if t(end) > 0
+        t = t / t(end);
+    end
+end
+
+function y_new = spline_interpolation(t, y, t_new, degree)
+    % B样条插值函数
+    % 使用MATLAB的spapi函数 (需要Curve Fitting Toolbox)
+    % 如果没有该工具箱，使用spline函数作为备选
+    
+    try
+        % 方法1: 使用spapi (更精确的B样条)
+        sp = spapi(degree + 1, t, y);  % degree+1 是样条阶数
+        y_new = fnval(sp, t_new);
+    catch
+        % 方法2: 使用spline函数 (三次样条)
+        warning('使用spline函数替代spapi (需要Curve Fitting Toolbox)');
+        y_new = spline(t, y, t_new);
     end
 end
 function draw_obstacles(obstacles)

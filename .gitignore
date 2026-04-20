@@ -1,0 +1,43 @@
+# MATLAB 文件
+*.m~
+*.asv
+*.slxc
+
+# 编译文件
+*.o
+*.exe
+*.dll
+*.so
+*.dylib
+
+# 照片、动画和大型媒体文件
+*.avi
+*.mp4
+*.mov
+*.wmv
+*.flv
+*.gif
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.svg
+*.webp
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 临时文件
+*.tmp
+*.temp
+
+# MATLAB 生成的文件
+slprj/
+__pycache__/
